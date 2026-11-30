@@ -29,7 +29,7 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request, id generated.Tr
 		h.errw.Write(w, r, err)
 		return
 	}
-	h.canceller.Cancel(id.String())
+	h.canceller.Cancel(r.Context(), id.String())
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)

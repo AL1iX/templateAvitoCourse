@@ -15,7 +15,7 @@ type useCase interface {
 }
 
 type canceller interface {
-	Cancel(tripID string)
+	Cancel(ctx context.Context, tripID string)
 }
 
 type errorWriter interface {

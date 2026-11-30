@@ -208,7 +208,7 @@ func TestHandle(t *testing.T) {
 			c := NewMockcanceller(ctrl)
 			tc.setup(uc)
 			if tc.wantCancel {
-				c.EXPECT().Cancel(tripID)
+				c.EXPECT().Cancel(gomock.Any(), tripID)
 			}
 
 			rec := serve(uc, c, tc.body)
@@ -309,7 +309,7 @@ func TestHandleCancelsQueuedRequestAfterTheUsecaseSucceeded(t *testing.T) {
 	gomock.InOrder(
 		uc.EXPECT().Execute(gomock.Any(), tripID, gomock.Any(), gomock.Any()).
 			Return(trip.RestorePosition(42, tripID, wantPoint, recordedAt), nil),
-		c.EXPECT().Cancel(tripID),
+		c.EXPECT().Cancel(gomock.Any(), tripID),
 	)
 
 	rec := serve(uc, c, body())

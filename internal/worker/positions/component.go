@@ -20,6 +20,7 @@ const (
 	resultDropped   = "dropped"
 	resultSuccess   = "success"
 	resultError     = "error"
+	resultCancelled = "cancelled"
 )
 
 type Config struct {
@@ -46,6 +47,7 @@ type Component struct {
 	logger    *slog.Logger
 	newTicker func(time.Duration) ticker
 
+	queueMu   sync.Mutex
 	inQueue   *inQueue
 	queue     *priorityQueue
 	active    atomic.Int64
@@ -117,9 +119,16 @@ func (c *Component) Stop(ctx context.Context) error {
 	return nil
 }
 
-func (c *Component) Cancel(tripID string) {
-	if version, exists := c.inQueue.cancel(tripID); exists {
+func (c *Component) Cancel(ctx context.Context, tripID string) {
+	c.queueMu.Lock()
+	version, cancelled := c.inQueue.cancel(tripID)
+	if cancelled {
 		c.queue.remove(tripID, version)
+	}
+	c.queueMu.Unlock()
+	if cancelled {
+		c.metrics.PositionRequest(ctx, resultCancelled)
+		c.logger.DebugContext(ctx, "position request cancelled before processing", "trip_id", tripID)
 	}
 }
 
@@ -168,16 +177,15 @@ func (c *Component) tick(ctx context.Context) {
 		}
 		read += len(trips)
 
-		queueFull := false
 		for _, t := range trips {
 			if ctx.Err() != nil {
 				return
 			}
-			if c.enqueue(ctx, t, span.SpanContext()) == resultDropped {
-				queueFull = true
+			if c.enqueue(ctx, t, span.SpanContext()) {
+				return
 			}
 		}
-		if queueFull || len(trips) < c.cfg.BatchSize {
+		if len(trips) < c.cfg.BatchSize {
 			return
 		}
 
@@ -186,33 +194,38 @@ func (c *Component) tick(ctx context.Context) {
 	}
 }
 
-func (c *Component) enqueue(ctx context.Context, t model.StaleTrip, scan trace.SpanContext) string {
-	version, added := c.inQueue.add(t.TripID)
-	if !added {
-		c.metrics.StaleCheck(ctx, resultDuplicate)
-		return resultDuplicate
-	}
-
-	accepted, evicted := c.queue.push(task{trip: t, version: version, scan: scan})
-	if evicted != nil && c.inQueue.finish(evicted.trip.TripID, evicted.version) {
-		c.countDropped(ctx)
+func (c *Component) enqueue(ctx context.Context, t model.StaleTrip, scan trace.SpanContext) (dropped bool) {
+	result, evicted := c.tryEnqueue(t, scan)
+	if evicted != nil {
+		c.metrics.StaleCheck(ctx, resultDropped)
 		c.logger.WarnContext(ctx, "position request queue is full, a trip silent for less time was evicted",
 			"trip_id", evicted.trip.TripID, "replaced_by", t.TripID)
 	}
-	if !accepted {
-		c.inQueue.finish(t.TripID, version)
-		c.countDropped(ctx)
+	if result == resultDropped {
 		c.logger.WarnContext(ctx, "position request queue is full, task dropped", "trip_id", t.TripID)
-		return resultDropped
 	}
-
-	c.metrics.StaleCheck(ctx, resultQueued)
-	return resultQueued
+	c.metrics.StaleCheck(ctx, result)
+	return result == resultDropped || evicted != nil
 }
 
-func (c *Component) countDropped(ctx context.Context) {
-	c.metrics.StaleCheck(ctx, resultDropped)
-	c.metrics.PositionRequest(ctx, resultDropped)
+func (c *Component) tryEnqueue(t model.StaleTrip, scan trace.SpanContext) (string, *task) {
+	c.queueMu.Lock()
+	defer c.queueMu.Unlock()
+
+	version, added := c.inQueue.add(t.TripID)
+	if !added {
+		return resultDuplicate, nil
+	}
+
+	accepted, evicted := c.queue.push(task{trip: t, version: version, scan: scan})
+	if !accepted {
+		c.inQueue.finish(t.TripID, version)
+		return resultDropped, nil
+	}
+	if evicted != nil {
+		c.inQueue.finish(evicted.trip.TripID, evicted.version)
+	}
+	return resultQueued, evicted
 }
 
 func (c *Component) worker() {
@@ -228,12 +241,12 @@ func (c *Component) worker() {
 }
 
 func (c *Component) handle(t task) {
-	if c.forceCtx.Err() != nil {
-		c.abandoned.Add(1)
+	if !c.inQueue.start(t.trip.TripID, t.version) {
 		return
 	}
-	if !c.inQueue.current(t.trip.TripID, t.version) {
-		c.logger.DebugContext(c.forceCtx, "position request cancelled before processing", "trip_id", t.trip.TripID)
+	if c.forceCtx.Err() != nil {
+		c.inQueue.finish(t.trip.TripID, t.version)
+		c.abandoned.Add(1)
 		return
 	}
 
@@ -248,6 +261,7 @@ func (c *Component) handle(t task) {
 
 	start := time.Now()
 	err := c.requestPosition(ctx, t)
+	duration := time.Since(start)
 	c.inQueue.finish(t.trip.TripID, t.version)
 
 	result := resultSuccess
@@ -258,7 +272,7 @@ func (c *Component) handle(t task) {
 		c.logger.WarnContext(ctx, "position request failed", "trip_id", t.trip.TripID, "error", err)
 	}
 	c.metrics.PositionRequest(ctx, result)
-	c.metrics.PositionRequestDuration(ctx, result, time.Since(start))
+	c.metrics.PositionRequestDuration(ctx, result, duration)
 }
 
 func (c *Component) requestPosition(ctx context.Context, t task) error {

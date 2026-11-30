@@ -139,7 +139,7 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	cfg.PositionBatchSize, err = optionalPositiveInt("POSITION_BATCH_SIZE", 100)
+	cfg.PositionBatchSize, err = optionalPositiveInt("POSITION_SCAN_BATCH_SIZE", 100)
 	if err != nil {
 		return Config{}, err
 	}

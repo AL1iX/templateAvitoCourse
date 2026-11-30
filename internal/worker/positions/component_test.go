@@ -33,12 +33,12 @@ const (
 	eventTimeout  = 10 * time.Second
 	testBatchSize = 1000
 
-	checkQueued    = "check:" + resultQueued
-	checkDuplicate = "check:" + resultDuplicate
-	checkDropped   = "check:" + resultDropped
-	requestSuccess = "request:" + resultSuccess
-	requestError   = "request:" + resultError
-	requestDropped = "request:" + resultDropped
+	checkQueued      = "check:" + resultQueued
+	checkDuplicate   = "check:" + resultDuplicate
+	checkDropped     = "check:" + resultDropped
+	requestSuccess   = "request:" + resultSuccess
+	requestError     = "request:" + resultError
+	requestCancelled = "request:" + resultCancelled
 )
 
 func TestMain(m *testing.M) {
@@ -91,12 +91,13 @@ func (f *fakeTicker) tick(t *testing.T) {
 }
 
 type fixture struct {
-	c       *Component
-	ticker  *fakeTicker
-	finder  *MockstaleTripFinder
-	gateway *MockpushGateway
-	events  chan string
-	rows    chan int
+	c         *Component
+	ticker    *fakeTicker
+	finder    *MockstaleTripFinder
+	gateway   *MockpushGateway
+	events    chan string
+	rows      chan int
+	durations chan string
 }
 
 func newFixture(t *testing.T, workers, queueSize int) *fixture {
@@ -104,18 +105,20 @@ func newFixture(t *testing.T, workers, queueSize int) *fixture {
 
 	ctrl := gomock.NewController(t)
 	f := &fixture{
-		ticker:  newFakeTicker(),
-		finder:  NewMockstaleTripFinder(ctrl),
-		gateway: NewMockpushGateway(ctrl),
-		events:  make(chan string, 1000),
-		rows:    make(chan int, 100),
+		ticker:    newFakeTicker(),
+		finder:    NewMockstaleTripFinder(ctrl),
+		gateway:   NewMockpushGateway(ctrl),
+		events:    make(chan string, 1000),
+		rows:      make(chan int, 100),
+		durations: make(chan string, 1000),
 	}
 	metrics := NewMockpositionMetrics(ctrl)
 	metrics.EXPECT().StaleCheck(gomock.Any(), gomock.Any()).
 		Do(func(_ context.Context, result string) { f.events <- "check:" + result }).AnyTimes()
 	metrics.EXPECT().PositionRequest(gomock.Any(), gomock.Any()).
 		Do(func(_ context.Context, result string) { f.events <- "request:" + result }).AnyTimes()
-	metrics.EXPECT().PositionRequestDuration(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+	metrics.EXPECT().PositionRequestDuration(gomock.Any(), gomock.AnyOf(resultSuccess, resultError), gomock.Any()).
+		Do(func(_ context.Context, result string, _ time.Duration) { f.durations <- result }).AnyTimes()
 	metrics.EXPECT().StaleScanRows(gomock.Any(), gomock.Any()).
 		Do(func(_ context.Context, rows int) { f.rows <- rows }).AnyTimes()
 
@@ -257,10 +260,47 @@ func TestTripIsQueuedAgainOnceItsRequestIsFinished(t *testing.T) {
 	}
 }
 
+func TestLatePositionKeepsAnInFlightTripReserved(t *testing.T) {
+	f := newFixture(t, 2, 10)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	finishRequest := func() { releaseOnce.Do(func() { close(release) }) }
+	f.finder.EXPECT().FindStale(gomock.Any(), time.Minute, testBatchSize, gomock.Nil()).
+		Return(staleTrips(tripA), nil).Times(3)
+	gomock.InOrder(
+		f.gateway.EXPECT().RequestPosition(gomock.Any(), tripA, driverOf(tripA)).
+			DoAndReturn(func(context.Context, string, string) error {
+				close(started)
+				<-release
+				return nil
+			}),
+		f.gateway.EXPECT().RequestPosition(gomock.Any(), tripA, driverOf(tripA)).Return(nil),
+	)
+	f.start(t)
+	defer finishRequest()
+
+	f.ticker.tick(t)
+	require.Equal(t, []string{checkQueued}, waitEvents(t, f.events, 1))
+	receive(t, started)
+
+	f.c.Cancel(t.Context(), tripA)
+	f.ticker.tick(t)
+	require.Equal(t, []string{checkDuplicate}, waitEvents(t, f.events, 1))
+	require.Empty(t, drain(f.events))
+
+	finishRequest()
+	require.Equal(t, []string{requestSuccess}, waitEvents(t, f.events, 1))
+	f.ticker.tick(t)
+	require.ElementsMatch(t, []string{checkQueued, requestSuccess}, waitEvents(t, f.events, 2))
+}
+
 func TestPositionCancelsRequestBetweenQueueingAndProcessing(t *testing.T) {
 	f := newFixture(t, 1, 10)
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
+	finishRequest := sync.OnceFunc(func() { close(release) })
+	defer finishRequest()
 	f.finder.EXPECT().FindStale(gomock.Any(), time.Minute, testBatchSize, gomock.Nil()).Return(staleTrips(tripA, tripB), nil)
 	f.gateway.EXPECT().RequestPosition(gomock.Any(), tripA, driverOf(tripA)).
 		DoAndReturn(func(context.Context, string, string) error {
@@ -273,17 +313,21 @@ func TestPositionCancelsRequestBetweenQueueingAndProcessing(t *testing.T) {
 	require.Equal(t, []string{checkQueued, checkQueued}, waitEvents(t, f.events, 2))
 	receive(t, started)
 
-	f.c.Cancel(tripB)
-	close(release)
+	f.c.Cancel(t.Context(), tripB)
+	f.c.Cancel(t.Context(), tripB)
+	finishRequest()
 	f.stop(t)
 
-	require.Equal(t, []string{requestSuccess}, drain(f.events), "only the trip that was not cancelled is requested")
+	require.Equal(t, []string{requestCancelled, requestSuccess}, drain(f.events))
+	require.Equal(t, []string{resultSuccess}, drain(f.durations))
 }
 
 func TestCancelTakesTheTripOutOfTheQueueAndItIsQueuedOnceAgain(t *testing.T) {
 	f := newFixture(t, 1, 10)
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
+	finishRequest := sync.OnceFunc(func() { close(release) })
+	defer finishRequest()
 	gomock.InOrder(
 		f.finder.EXPECT().FindStale(gomock.Any(), time.Minute, testBatchSize, gomock.Nil()).Return(staleTrips(tripA, tripB), nil),
 		f.finder.EXPECT().FindStale(gomock.Any(), time.Minute, testBatchSize, gomock.Nil()).Return(staleTrips(tripB), nil),
@@ -301,12 +345,12 @@ func TestCancelTakesTheTripOutOfTheQueueAndItIsQueuedOnceAgain(t *testing.T) {
 	receive(t, started)
 
 	require.Equal(t, 1, f.c.QueueSize())
-	f.c.Cancel(tripB)
+	f.c.Cancel(t.Context(), tripB)
 	require.Zero(t, f.c.QueueSize(), "the cancelled task leaves the queue")
 	f.ticker.tick(t)
-	require.Equal(t, []string{checkQueued}, waitEvents(t, f.events, 1), "the cancelled trip is queued again")
+	require.Equal(t, []string{requestCancelled, checkQueued}, waitEvents(t, f.events, 2), "the cancelled trip is queued again")
 	require.Equal(t, 1, f.c.QueueSize(), "the trip is in the queue once")
-	close(release)
+	finishRequest()
 	f.stop(t)
 
 	require.Equal(t, []string{requestSuccess, requestSuccess}, drain(f.events),
@@ -321,12 +365,12 @@ func TestTaskTakenByAWorkerBeforeCancelIsDiscardedEvenIfTheTripIsQueuedAgain(t *
 	f.c.tick(t.Context())
 	taken, ok := f.c.queue.pop()
 	require.True(t, ok)
-	f.c.Cancel(tripA)
+	f.c.Cancel(t.Context(), tripA)
 	f.c.tick(t.Context())
 
 	f.c.handle(taken)
 
-	require.Equal(t, []string{checkQueued, checkQueued}, drain(f.events), "no request for the cancelled copy")
+	require.Equal(t, []string{checkQueued, requestCancelled, checkQueued}, drain(f.events), "no request for the cancelled copy")
 	require.Equal(t, 1, f.c.QueueSize(), "the new copy is still waiting")
 }
 
@@ -341,11 +385,10 @@ func TestFullQueueDropsTripsWithoutBlockingTheScanner(t *testing.T) {
 
 	require.ElementsMatch(t, []string{
 		checkQueued, checkQueued,
-		checkDropped, checkDropped, checkDropped,
-		requestDropped, requestDropped, requestDropped,
+		checkDropped,
 	}, drain(f.events))
 	require.Equal(t, 2, f.c.QueueSize())
-	require.Equal(t, 3, strings.Count(logs.String(), `"level":"WARN"`))
+	require.Equal(t, 1, strings.Count(logs.String(), `"level":"WARN"`))
 
 	f.c.queue.pop()
 	f.c.queue.pop()
@@ -354,7 +397,7 @@ func TestFullQueueDropsTripsWithoutBlockingTheScanner(t *testing.T) {
 	require.ElementsMatch(t, []string{
 		checkDuplicate, checkDuplicate,
 		checkQueued, checkQueued,
-		checkDropped, requestDropped,
+		checkDropped,
 	}, drain(f.events), "the dropped trips left no trace in the queue and are retried")
 }
 
@@ -413,15 +456,21 @@ func TestScannerAsksAgainAfterAFullLastBatch(t *testing.T) {
 }
 
 func TestScannerStopsReadingBatchesWhenQueueIsFull(t *testing.T) {
-	f := newFixture(t, 1, 2)
-	f.c.cfg.BatchSize = 3
-	f.finder.EXPECT().FindStale(gomock.Any(), time.Minute, 3, gomock.Nil()).Return(batchOf(0, 3), nil)
+	f := newFixture(t, 1, 50)
+	f.c.cfg.BatchSize = 100
+	trips := batchOf(0, 250)
+	f.finder.EXPECT().FindStale(gomock.Any(), time.Minute, 100, gomock.Nil()).Return(trips[:100], nil)
 
 	f.c.tick(t.Context())
 
-	require.ElementsMatch(t,
-		[]string{checkQueued, checkQueued, checkDropped, requestDropped}, drain(f.events))
-	require.Equal(t, 3, receive(t, f.rows), "the next batch is not read, the next tick starts again")
+	events := drain(f.events)
+	require.Len(t, events, 51)
+	for _, event := range events[:50] {
+		require.Equal(t, checkQueued, event)
+	}
+	require.Equal(t, checkDropped, events[50])
+	require.Equal(t, 50, f.c.QueueSize())
+	require.Equal(t, 100, receive(t, f.rows))
 }
 
 func tripAt(id string, minute int) model.StaleTrip {
@@ -456,15 +505,15 @@ func TestFullQueueEvictsTheFresherTripForAnOlderOne(t *testing.T) {
 		f.finder.EXPECT().FindStale(gomock.Any(), time.Minute, testBatchSize, gomock.Nil()).
 			Return([]model.StaleTrip{tripAt(tripB, 20), tripAt(tripC, 30)}, nil),
 		f.finder.EXPECT().FindStale(gomock.Any(), time.Minute, testBatchSize, gomock.Nil()).
-			Return([]model.StaleTrip{tripAt(tripA, 10)}, nil),
+			Return([]model.StaleTrip{tripAt(tripA, 10), tripAt(tripD, 15)}, nil),
 	)
 	f.c.tick(t.Context())
 	require.Equal(t, []string{checkQueued, checkQueued}, drain(f.events))
 
 	f.c.tick(t.Context())
 
-	require.ElementsMatch(t, []string{checkDropped, requestDropped, checkQueued}, drain(f.events),
-		"the evicted trip counts as dropped, the older one as queued")
+	require.ElementsMatch(t, []string{checkDropped, checkQueued}, drain(f.events),
+		"the eviction stops the tick before the next candidate")
 	require.Equal(t, 2, f.c.QueueSize())
 	require.Equal(t, 1, strings.Count(logs.String(), `"level":"WARN"`))
 	require.Contains(t, logs.String(), `"trip_id":"`+tripC+`"`)
@@ -487,11 +536,11 @@ func TestCancelledTaskDoesNotTakeASlotFromTheNextTrip(t *testing.T) {
 	)
 	f.c.tick(t.Context())
 	drain(f.events)
-	f.c.Cancel(tripC)
+	f.c.Cancel(t.Context(), tripC)
 
 	f.c.tick(t.Context())
 
-	require.Equal(t, []string{checkQueued}, drain(f.events), "the freed slot is used, nothing is dropped or evicted")
+	require.Equal(t, []string{requestCancelled, checkQueued}, drain(f.events), "the freed slot is used, nothing is dropped or evicted")
 	require.Equal(t, 2, f.c.QueueSize())
 	require.NotContains(t, logs.String(), `"level":"WARN"`)
 }
@@ -532,7 +581,7 @@ func TestFullQueueDropsAFresherTripAndKeepsTheOlderOnes(t *testing.T) {
 
 	f.c.tick(t.Context())
 
-	require.ElementsMatch(t, []string{checkDropped, requestDropped}, drain(f.events))
+	require.ElementsMatch(t, []string{checkDropped}, drain(f.events))
 	kept, _ := f.c.queue.pop()
 	require.Equal(t, tripA, kept.trip.TripID)
 }
@@ -673,6 +722,8 @@ func TestPushErrorDoesNotStopTheWorker(t *testing.T) {
 
 	events := waitEvents(t, f.events, 4)
 	require.ElementsMatch(t, []string{checkQueued, checkQueued, requestError, requestSuccess}, events)
+	f.stop(t)
+	require.Equal(t, []string{resultError, resultSuccess}, drain(f.durations))
 }
 
 func TestTicksDoNotOverlap(t *testing.T) {

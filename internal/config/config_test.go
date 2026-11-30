@@ -12,7 +12,7 @@ const (
 	keyStaleAfter    = "POSITION_STALE_AFTER"
 	keyWorkers       = "POSITION_WORKERS"
 	keyQueueSize     = "POSITION_QUEUE_SIZE"
-	keyBatchSize     = "POSITION_BATCH_SIZE"
+	keyBatchSize     = "POSITION_SCAN_BATCH_SIZE"
 	keyPushURL       = "PUSH_HTTP_URL"
 	keyPushTimeout   = "PUSH_REQUEST_TIMEOUT"
 

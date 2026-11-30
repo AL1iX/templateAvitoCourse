@@ -83,15 +83,15 @@ func (m *Mockcanceller) EXPECT() *MockcancellerMockRecorder {
 }
 
 // Cancel mocks base method.
-func (m *Mockcanceller) Cancel(tripID string) {
+func (m *Mockcanceller) Cancel(ctx context.Context, tripID string) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "Cancel", tripID)
+	m.ctrl.Call(m, "Cancel", ctx, tripID)
 }
 
 // Cancel indicates an expected call of Cancel.
-func (mr *MockcancellerMockRecorder) Cancel(tripID any) *gomock.Call {
+func (mr *MockcancellerMockRecorder) Cancel(ctx, tripID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Cancel", reflect.TypeOf((*Mockcanceller)(nil).Cancel), tripID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Cancel", reflect.TypeOf((*Mockcanceller)(nil).Cancel), ctx, tripID)
 }
 
 // MockerrorWriter is a mock of errorWriter interface.

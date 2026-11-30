@@ -50,7 +50,7 @@ func TestInQueueCancelRemovesTheEntry(t *testing.T) {
 
 	q.cancel("t1")
 
-	require.False(t, q.current("t1", version))
+	require.False(t, q.start("t1", version))
 	_, ok := q.add("t1")
 	require.True(t, ok, "a cancelled trip can be queued again")
 }
@@ -62,14 +62,12 @@ func TestInQueueStaleVersionDoesNotTouchTheNewEntry(t *testing.T) {
 	fresh, ok := q.add("t1")
 	require.True(t, ok)
 
-	require.False(t, q.current("t1", stale), "a worker that took the old copy must discard it")
-	require.True(t, q.current("t1", fresh))
-
-	q.finish("t1", stale)
-	require.True(t, q.current("t1", fresh), "finishing a stale copy keeps the new entry")
+	require.False(t, q.start("t1", stale), "a worker that took the old copy must discard it")
+	require.False(t, q.finish("t1", stale))
+	require.True(t, q.start("t1", fresh), "finishing a stale copy keeps the new entry")
 
 	q.finish("t1", fresh)
-	require.False(t, q.current("t1", fresh))
+	require.False(t, q.start("t1", fresh))
 	_, ok = q.add("t1")
 	require.True(t, ok, "a finished trip can be queued again")
 }
@@ -87,7 +85,7 @@ func TestInQueueConcurrentUseIsRaceFree(t *testing.T) {
 			defer wg.Done()
 			for range rounds {
 				if version, ok := q.add("t1"); ok {
-					q.current("t1", version)
+					q.start("t1", version)
 					q.finish("t1", version)
 				}
 				q.cancel("t1")

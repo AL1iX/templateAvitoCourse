@@ -26,11 +26,11 @@ func NewPositionMetrics(meter metric.Meter) (*PositionMetrics, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create stale_checks counter: %w", err)
 	}
-	scanRows, err := meter.Int64Histogram("tripgo.stale_scan.rows",
+	scanRows, err := meter.Int64Histogram("tripgo.stale_checks.rows_read",
 		metric.WithUnit("{row}"), metric.WithDescription("Rows the scanner read from the database during one tick."),
 		metric.WithExplicitBucketBoundaries(staleScanRowsBuckets...))
 	if err != nil {
-		return nil, fmt.Errorf("create stale_scan.rows histogram: %w", err)
+		return nil, fmt.Errorf("create stale_checks.rows_read histogram: %w", err)
 	}
 	requests, err := meter.Int64Counter("tripgo.position_requests",
 		metric.WithUnit("{request}"), metric.WithDescription("Outcome of a position request."))
