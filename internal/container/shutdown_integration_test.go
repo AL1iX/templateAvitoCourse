@@ -26,6 +26,7 @@ func TestMain(m *testing.M) {
 
 func TestShutdownLeavesNoGoroutines(t *testing.T) {
 	t.Setenv("HTTP_ADDR", "127.0.0.1:0")
+	t.Setenv("GRPC_ADDR", "127.0.0.1:0")
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", unreachableCollector)
 	t.Setenv("IDEMPOTENCY_KEY_TTL", neverExpiring)
 	cfg, err := config.Load()

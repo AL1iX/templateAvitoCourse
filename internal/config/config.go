@@ -3,7 +3,6 @@ package config
 import (
 	"fmt"
 	"log/slog"
-	"net/url"
 	"os"
 	"strconv"
 	"time"
@@ -11,6 +10,7 @@ import (
 
 type Config struct {
 	HTTPAddr        string
+	GRPCAddr        string
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
 
@@ -28,8 +28,15 @@ type Config struct {
 	PositionWorkers       int
 	PositionQueueSize     int
 	PositionBatchSize     int
-	PushHTTPURL           string
+	PushGRPCAddr          string
 	PushRequestTimeout    time.Duration
+
+	BrokerBrokers        []string
+	BrokerRequestTimeout time.Duration
+	TripEventsTopic      string
+	TripCommandsTopic    string
+	TripCommandsDLQTopic string
+	ConsumerGroup        string
 
 	HTTPReadTimeout       time.Duration
 	HTTPReadHeaderTimeout time.Duration
@@ -144,11 +151,6 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	cfg.PushHTTPURL, err = requireHTTPURL("PUSH_HTTP_URL")
-	if err != nil {
-		return Config{}, err
-	}
-
 	cfg.PushRequestTimeout, err = optionalPositiveDuration("PUSH_REQUEST_TIMEOUT", time.Second)
 	if err != nil {
 		return Config{}, err
@@ -157,6 +159,9 @@ func Load() (Config, error) {
 	if cfg.DatabaseMinConns > cfg.DatabaseMaxConns {
 		return Config{}, fmt.Errorf("DATABASE_MIN_CONNS (%d) must not exceed DATABASE_MAX_CONNS (%d)",
 			cfg.DatabaseMinConns, cfg.DatabaseMaxConns)
+	}
+	if err := cfg.loadMessaging(); err != nil {
+		return Config{}, err
 	}
 	return cfg, nil
 }
@@ -229,20 +234,6 @@ func optionalPositiveInt(key string, def int) (int, error) {
 		return 0, fmt.Errorf("environment variable %s (%d) must be positive", key, n)
 	}
 	return n, nil
-}
-
-func requireHTTPURL(key string) (string, error) {
-	v, err := requireString(key)
-	if err != nil {
-		return "", err
-	}
-	u, err := url.Parse(v)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
-		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", fmt.Errorf("environment variable %s must be an http or https URL with a host, "+
-			"without credentials, query and fragment", key)
-	}
-	return v, nil
 }
 
 func requireInt32(key string) (int32, error) {
