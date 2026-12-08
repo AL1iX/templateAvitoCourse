@@ -19,26 +19,24 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	TripService_CreateTrip_FullMethodName    = "/tripgo.trip.v1.TripService/CreateTrip"
-	TripService_GetTrip_FullMethodName       = "/tripgo.trip.v1.TripService/GetTrip"
-	TripService_FinishTrip_FullMethodName    = "/tripgo.trip.v1.TripService/FinishTrip"
-	TripService_AddPosition_FullMethodName   = "/tripgo.trip.v1.TripService/AddPosition"
-	TripService_ListPositions_FullMethodName = "/tripgo.trip.v1.TripService/ListPositions"
+	TripService_CreateTrip_FullMethodName         = "/tripgo.trip.v1.TripService/CreateTrip"
+	TripService_GetTrip_FullMethodName            = "/tripgo.trip.v1.TripService/GetTrip"
+	TripService_FinishTrip_FullMethodName         = "/tripgo.trip.v1.TripService/FinishTrip"
+	TripService_AddPosition_FullMethodName        = "/tripgo.trip.v1.TripService/AddPosition"
+	TripService_ListPositions_FullMethodName      = "/tripgo.trip.v1.TripService/ListPositions"
+	TripService_WatchTripPositions_FullMethodName = "/tripgo.trip.v1.TripService/WatchTripPositions"
 )
 
 // TripServiceClient is the client API for TripService service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
-//
-// Заготовка контракта для лабораторной работы 4.
-// В отличие от push.proto и trip_events.proto, это ВАШ контракт:
-// его можно и нужно дополнять. Требования — tasks/04-grpc-and-events, §4.1.
 type TripServiceClient interface {
 	CreateTrip(ctx context.Context, in *CreateTripRequest, opts ...grpc.CallOption) (*Trip, error)
 	GetTrip(ctx context.Context, in *GetTripRequest, opts ...grpc.CallOption) (*Trip, error)
 	FinishTrip(ctx context.Context, in *FinishTripRequest, opts ...grpc.CallOption) (*Trip, error)
 	AddPosition(ctx context.Context, in *AddPositionRequest, opts ...grpc.CallOption) (*Position, error)
 	ListPositions(ctx context.Context, in *ListPositionsRequest, opts ...grpc.CallOption) (*ListPositionsResponse, error)
+	WatchTripPositions(ctx context.Context, in *WatchTripPositionsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[Position], error)
 }
 
 type tripServiceClient struct {
@@ -99,19 +97,35 @@ func (c *tripServiceClient) ListPositions(ctx context.Context, in *ListPositions
 	return out, nil
 }
 
+func (c *tripServiceClient) WatchTripPositions(ctx context.Context, in *WatchTripPositionsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[Position], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &TripService_ServiceDesc.Streams[0], TripService_WatchTripPositions_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[WatchTripPositionsRequest, Position]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type TripService_WatchTripPositionsClient = grpc.ServerStreamingClient[Position]
+
 // TripServiceServer is the server API for TripService service.
 // All implementations must embed UnimplementedTripServiceServer
 // for forward compatibility.
-//
-// Заготовка контракта для лабораторной работы 4.
-// В отличие от push.proto и trip_events.proto, это ВАШ контракт:
-// его можно и нужно дополнять. Требования — tasks/04-grpc-and-events, §4.1.
 type TripServiceServer interface {
 	CreateTrip(context.Context, *CreateTripRequest) (*Trip, error)
 	GetTrip(context.Context, *GetTripRequest) (*Trip, error)
 	FinishTrip(context.Context, *FinishTripRequest) (*Trip, error)
 	AddPosition(context.Context, *AddPositionRequest) (*Position, error)
 	ListPositions(context.Context, *ListPositionsRequest) (*ListPositionsResponse, error)
+	WatchTripPositions(*WatchTripPositionsRequest, grpc.ServerStreamingServer[Position]) error
 	mustEmbedUnimplementedTripServiceServer()
 }
 
@@ -136,6 +150,9 @@ func (UnimplementedTripServiceServer) AddPosition(context.Context, *AddPositionR
 }
 func (UnimplementedTripServiceServer) ListPositions(context.Context, *ListPositionsRequest) (*ListPositionsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListPositions not implemented")
+}
+func (UnimplementedTripServiceServer) WatchTripPositions(*WatchTripPositionsRequest, grpc.ServerStreamingServer[Position]) error {
+	return status.Error(codes.Unimplemented, "method WatchTripPositions not implemented")
 }
 func (UnimplementedTripServiceServer) mustEmbedUnimplementedTripServiceServer() {}
 func (UnimplementedTripServiceServer) testEmbeddedByValue()                     {}
@@ -248,6 +265,17 @@ func _TripService_ListPositions_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _TripService_WatchTripPositions_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(WatchTripPositionsRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(TripServiceServer).WatchTripPositions(m, &grpc.GenericServerStream[WatchTripPositionsRequest, Position]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type TripService_WatchTripPositionsServer = grpc.ServerStreamingServer[Position]
+
 // TripService_ServiceDesc is the grpc.ServiceDesc for TripService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -276,6 +304,12 @@ var TripService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _TripService_ListPositions_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "WatchTripPositions",
+			Handler:       _TripService_WatchTripPositions_Handler,
+			ServerStreams: true,
+		},
+	},
 	Metadata: "trip/v1/trip_service.proto",
 }

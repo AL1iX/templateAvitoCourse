@@ -13,14 +13,18 @@ const (
 	keyWorkers       = "POSITION_WORKERS"
 	keyQueueSize     = "POSITION_QUEUE_SIZE"
 	keyBatchSize     = "POSITION_SCAN_BATCH_SIZE"
-	keyPushURL       = "PUSH_HTTP_URL"
+	keyPushAddr      = "PUSH_GRPC_ADDR"
 	keyPushTimeout   = "PUSH_REQUEST_TIMEOUT"
+	keyGRPCAddr      = "GRPC_ADDR"
+	keyBrokers       = "BROKER_BROKERS"
 
-	testPushURL = "http://localhost:8090"
+	testPushAddr = "localhost:9095"
 )
 
 var requiredEnv = map[string]string{
 	"HTTP_ADDR":                  ":8080",
+	keyGRPCAddr:                  ":9091",
+	keyBrokers:                   "localhost:19092",
 	"LOG_LEVEL":                  "info",
 	"SHUTDOWN_TIMEOUT":           "10s",
 	"DATABASE_URL":               "postgres://tripgo@localhost:5432/tripgo?sslmode=disable",
@@ -29,7 +33,7 @@ var requiredEnv = map[string]string{
 	"DATABASE_MAX_CONN_LIFETIME": "30m",
 	"DATABASE_CONNECT_TIMEOUT":   "5s",
 	"DATABASE_QUERY_TIMEOUT":     "3s",
-	keyPushURL:                   testPushURL,
+	keyPushAddr:                  testPushAddr,
 }
 
 var optionalKeys = []string{
@@ -44,6 +48,11 @@ var optionalKeys = []string{
 	keyQueueSize,
 	keyBatchSize,
 	keyPushTimeout,
+	"BROKER_REQUEST_TIMEOUT",
+	"TRIP_EVENTS_TOPIC",
+	"TRIP_COMMANDS_TOPIC",
+	"TRIP_COMMANDS_DLQ_TOPIC",
+	"CONSUMER_GROUP",
 }
 
 func setEnv(t *testing.T, overrides map[string]string) {
@@ -72,7 +81,9 @@ func TestLoadPositionDefaults(t *testing.T) {
 	require.Equal(t, 100, cfg.PositionQueueSize)
 	require.Equal(t, 100, cfg.PositionBatchSize)
 	require.Equal(t, time.Second, cfg.PushRequestTimeout)
-	require.Equal(t, testPushURL, cfg.PushHTTPURL)
+	require.Equal(t, testPushAddr, cfg.PushGRPCAddr)
+	require.Equal(t, []string{"localhost:19092"}, cfg.BrokerBrokers)
+	require.Equal(t, "trip.commands.v1.dlq", cfg.TripCommandsDLQTopic)
 }
 
 func TestLoadPositionOverrides(t *testing.T) {
@@ -83,7 +94,8 @@ func TestLoadPositionOverrides(t *testing.T) {
 		keyQueueSize:     "10",
 		keyBatchSize:     "50",
 		keyPushTimeout:   "250ms",
-		keyPushURL:       "https://push.internal:8443",
+		keyPushAddr:      "push.internal:8443",
+		keyBrokers:       "broker1:9092, [::1]:9092",
 	})
 
 	cfg, err := Load()
@@ -95,7 +107,8 @@ func TestLoadPositionOverrides(t *testing.T) {
 	require.Equal(t, 10, cfg.PositionQueueSize)
 	require.Equal(t, 50, cfg.PositionBatchSize)
 	require.Equal(t, 250*time.Millisecond, cfg.PushRequestTimeout)
-	require.Equal(t, "https://push.internal:8443", cfg.PushHTTPURL)
+	require.Equal(t, "push.internal:8443", cfg.PushGRPCAddr)
+	require.Equal(t, []string{"broker1:9092", "[::1]:9092"}, cfg.BrokerBrokers)
 }
 
 func TestLoadRejectsInvalidPositionSettings(t *testing.T) {
@@ -120,14 +133,17 @@ func TestLoadRejectsInvalidPositionSettings(t *testing.T) {
 		{name: "batch size is not a number", key: keyBatchSize, value: "many"},
 		{name: "push timeout is zero", key: keyPushTimeout, value: "0s"},
 		{name: "push timeout has no unit", key: keyPushTimeout, value: "1"},
-		{name: "push url is missing", key: keyPushURL, value: ""},
-		{name: "push url has no scheme", key: keyPushURL, value: "localhost:23809"},
-		{name: "push url has an unsupported scheme", key: keyPushURL, value: "ftp://localhost:21"},
-		{name: "push url has no host", key: keyPushURL, value: "http://"},
-		{name: "push url is malformed", key: keyPushURL, value: "://localhost"},
-		{name: "push url has a query", key: keyPushURL, value: "http://localhost:8090/?x=1"},
-		{name: "push url has a fragment", key: keyPushURL, value: "http://localhost:8090/#x"},
-		{name: "push url has a user", key: keyPushURL, value: "http://user@localhost:8090"},
+		{name: "push address is missing", key: keyPushAddr, value: ""},
+		{name: "push address is a URL", key: keyPushAddr, value: "http://localhost:8090"},
+		{name: "push address has no host", key: keyPushAddr, value: ":9090"},
+		{name: "push address has no port", key: keyPushAddr, value: "localhost"},
+		{name: "push address has a user", key: keyPushAddr, value: "user@localhost:8090"},
+		{name: "broker address is missing", key: keyBrokers, value: ""},
+		{name: "broker list has empty entry", key: keyBrokers, value: "broker:9092,"},
+		{name: "broker timeout is negative", key: "BROKER_REQUEST_TIMEOUT", value: "-1s"},
+		{name: "gRPC address is missing", key: keyGRPCAddr, value: ""},
+		{name: "gRPC port is invalid", key: keyGRPCAddr, value: ":70000"},
+		{name: "DLQ matches commands topic", key: "TRIP_COMMANDS_DLQ_TOPIC", value: "trip.commands.v1"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

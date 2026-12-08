@@ -35,7 +35,7 @@ func (u *UseCase) Execute(ctx context.Context, in model.CreateTripInput) (model.
 		}
 	}
 
-	t, err := trip.New(uuid.NewString(), in.UserID, in.DriverID, in.Start, in.End, in.Price, time.Now().UTC().Truncate(time.Microsecond))
+	t, err := newTrip(in)
 	if err != nil {
 		return model.CreateTripResult{}, fmt.Errorf("create trip: %w", err)
 	}
@@ -72,9 +72,18 @@ func (u *UseCase) Execute(ctx context.Context, in model.CreateTripInput) (model.
 		return model.CreateTripResult{}, fmt.Errorf("create trip: %w", err)
 	}
 
-	u.metrics.TripCreated(ctx)
-	u.logger.InfoContext(ctx, "trip created", "trip_id", t.ID())
+	u.recordCreation(ctx, t.ID())
 	return model.CreateTripResult{Trip: t}, nil
+}
+
+func newTrip(in model.CreateTripInput) (*trip.Trip, error) {
+	return trip.New(uuid.NewString(), in.UserID, in.DriverID, in.Start, in.End, in.Price,
+		time.Now().UTC().Truncate(time.Microsecond))
+}
+
+func (u *UseCase) recordCreation(ctx context.Context, id string) {
+	u.metrics.TripCreated(ctx)
+	u.logger.InfoContext(ctx, "trip created", "trip_id", id)
 }
 
 func (u *UseCase) replay(ctx context.Context, in model.CreateTripInput) (model.CreateTripResult, bool, error) {

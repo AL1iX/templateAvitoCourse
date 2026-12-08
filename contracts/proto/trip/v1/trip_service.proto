@@ -6,9 +6,6 @@ option go_package = "github.com/AL1iX/templateAvitoCourse/internal/generated/tri
 
 import "google/protobuf/timestamp.proto";
 
-// Заготовка контракта для лабораторной работы 4.
-// В отличие от push.proto и trip_events.proto, это ВАШ контракт:
-// его можно и нужно дополнять. Требования — tasks/04-grpc-and-events, §4.1.
 service TripService {
   rpc CreateTrip(CreateTripRequest) returns (Trip);
   rpc GetTrip(GetTripRequest) returns (Trip);
@@ -16,13 +13,12 @@ service TripService {
   rpc AddPosition(AddPositionRequest) returns (Position);
   rpc ListPositions(ListPositionsRequest) returns (ListPositionsResponse);
 
-  // Задание со звёздочкой: подписка на координаты поездки.
-  // rpc WatchTripPositions(WatchTripPositionsRequest) returns (stream Position);
+  rpc WatchTripPositions(WatchTripPositionsRequest) returns (stream Position);
 }
 
 message Coordinates {
-  double latitude = 1;
-  double longitude = 2;
+  optional double latitude = 1;
+  optional double longitude = 2;
 }
 
 enum TripStatus {
@@ -82,4 +78,8 @@ message ListPositionsRequest {
 
 message ListPositionsResponse {
   repeated Position positions = 1;
+}
+
+message WatchTripPositionsRequest {
+  string trip_id = 1;
 }
