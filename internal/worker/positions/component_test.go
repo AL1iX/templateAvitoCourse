@@ -726,6 +726,26 @@ func TestPushErrorDoesNotStopTheWorker(t *testing.T) {
 	require.Equal(t, []string{resultError, resultSuccess}, drain(f.durations))
 }
 
+type testRPCError struct{ error }
+
+func (testRPCError) GRPCCode() string { return "Unavailable" }
+
+func TestPushErrorLogsGRPCCode(t *testing.T) {
+	f := newFixture(t, 1, 10)
+	var logs bytes.Buffer
+	f.c.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	f.finder.EXPECT().FindStale(gomock.Any(), time.Minute, testBatchSize, gomock.Nil()).Return(staleTrips(tripA), nil)
+	f.gateway.EXPECT().RequestPosition(gomock.Any(), tripA, driverOf(tripA)).
+		Return(fmt.Errorf("push call: %w", testRPCError{errors.New("push is down")}))
+	f.start(t)
+
+	f.ticker.tick(t)
+	require.ElementsMatch(t, []string{checkQueued, requestError}, waitEvents(t, f.events, 2))
+	f.stop(t)
+
+	require.Contains(t, logs.String(), `"grpc_code":"Unavailable"`)
+}
+
 func TestTicksDoNotOverlap(t *testing.T) {
 	f := newFixture(t, 1, 10)
 	var inFlight, maxInFlight atomic.Int32

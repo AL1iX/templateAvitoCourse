@@ -9,9 +9,19 @@ import (
 
 //go:generate go tool mockgen -source=contract.go -destination=mocks_test.go -package=create
 
-type tripRepository interface {
+type tripSaver interface {
 	Save(ctx context.Context, t *trip.Trip) error
+}
+
+type tripRepository interface {
+	tripSaver
 	GetByID(ctx context.Context, id string) (*trip.Trip, error)
+}
+
+type commandStore interface {
+	LockCommand(ctx context.Context, id string) error
+	CommandProcessed(ctx context.Context, id string) (bool, error)
+	SaveProcessedCommand(ctx context.Context, id, tripID string) error
 }
 
 type idempotencyStore interface {
