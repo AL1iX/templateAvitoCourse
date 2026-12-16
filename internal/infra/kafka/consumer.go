@@ -14,115 +14,181 @@ import (
 
 const maxPollRecords = 16
 
+type partitionWorkers struct {
+	mu     sync.Mutex
+	active map[int32]*partitionWorker
+	all    sync.WaitGroup
+}
+
+type partitionWorker struct {
+	stop context.CancelFunc
+	done chan struct{}
+}
+
 func (c *Client) Run(ctx context.Context, handle func(context.Context, Record) error) error {
-	pausedUntil := make(map[int32]time.Time)
+	defer c.workers.all.Wait()
 	for ctx.Err() == nil {
-		pollCtx, cancel := context.WithTimeout(ctx, c.resumePartitions(pausedUntil))
+		pollCtx, cancel := context.WithTimeout(ctx, c.timeout)
 		fetches := c.broker.PollRecords(pollCtx, maxPollRecords)
 		cancel()
+
+		if ctx.Err() != nil {
+			c.broker.AllowRebalance()
+			return nil
+		}
 		if fetches.IsClientClosed() {
+			c.broker.AllowRebalance()
 			return kgo.ErrClientClosed
 		}
-		if ctx.Err() == nil {
-			for _, failure := range fetches.Errors() {
-				if !errors.Is(failure.Err, context.DeadlineExceeded) {
-					c.logger.WarnContext(ctx, "Kafka fetch failed", "error", failure.Err)
-				}
+		for _, failure := range fetches.Errors() {
+			if !errors.Is(failure.Err, context.DeadlineExceeded) {
+				c.logger.WarnContext(ctx, "Kafka fetch failed", "error", failure.Err)
 			}
-			partitions := c.consumeFetches(ctx, fetches, handle)
-			if len(partitions) != 0 {
-				c.broker.PauseFetchPartitions(map[string][]int32{c.commandsTopic: partitions})
-				resumeAt := time.Now().Add(c.timeout)
-				for _, partition := range partitions {
-					pausedUntil[partition] = resumeAt
-				}
-			}
+		}
+
+		batches := make(map[int32][]*kgo.Record)
+		fetches.EachRecord(func(record *kgo.Record) {
+			batches[record.Partition] = append(batches[record.Partition], record)
+		})
+		for partition, records := range batches {
+			c.workers.start(ctx, c, partition, records, handle)
 		}
 		c.broker.AllowRebalance()
 	}
 	return nil
 }
 
-func (c *Client) resumePartitions(pausedUntil map[int32]time.Time) time.Duration {
-	now := time.Now()
-	pollFor := c.timeout
-	var ready []int32
-	for partition, until := range pausedUntil {
-		remaining := until.Sub(now)
-		if remaining <= 0 {
-			delete(pausedUntil, partition)
-			ready = append(ready, partition)
-			continue
-		}
-		pollFor = min(pollFor, remaining)
-	}
-	if len(ready) != 0 {
-		c.broker.ResumeFetchPartitions(map[string][]int32{c.commandsTopic: ready})
-	}
-	return pollFor
-}
+func (w *partitionWorkers) start(
+	ctx context.Context,
+	c *Client,
+	partition int32,
+	records []*kgo.Record,
+	handle func(context.Context, Record) error,
+) {
+	assignment, stop := context.WithCancel(c.brokerContext)
+	worker := &partitionWorker{stop: stop, done: make(chan struct{})}
+	partitions := map[string][]int32{records[0].Topic: {partition}}
 
-func (c *Client) consumeFetches(ctx context.Context, fetches kgo.Fetches, handle func(context.Context, Record) error) []int32 {
-	partitions := make(map[int32][]*kgo.Record)
-	fetches.EachRecord(func(record *kgo.Record) {
-		partitions[record.Partition] = append(partitions[record.Partition], record)
+	w.mu.Lock()
+	c.broker.PauseFetchPartitions(partitions)
+	w.active[partition] = worker
+	w.mu.Unlock()
+
+	w.all.Go(func() {
+		defer close(worker.done)
+		defer stop()
+		c.consumePartition(ctx, assignment, records, handle)
+
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.active[partition] == worker {
+			delete(w.active, partition)
+			c.broker.ResumeFetchPartitions(partitions)
+		}
 	})
-
-	rewinds := make(chan *kgo.Record, len(partitions))
-	var workers sync.WaitGroup
-	for _, records := range partitions {
-		workers.Go(func() {
-			for _, record := range records {
-				if ctx.Err() != nil {
-					return
-				}
-				if err := c.consumeRecord(ctx, record, handle); err != nil {
-					c.logger.ErrorContext(ctx, "Kafka command left uncommitted", "error", err,
-						"topic", record.Topic, "partition", record.Partition, "offset", record.Offset)
-					rewinds <- record
-					return
-				}
-			}
-		})
-	}
-	workers.Wait()
-	close(rewinds)
-
-	offsets := make(map[string]map[int32]kgo.EpochOffset)
-	failed := make([]int32, 0, len(rewinds))
-	for record := range rewinds {
-		if offsets[record.Topic] == nil {
-			offsets[record.Topic] = make(map[int32]kgo.EpochOffset)
-		}
-		offsets[record.Topic][record.Partition] = kgo.EpochOffset{Epoch: record.LeaderEpoch, Offset: record.Offset}
-		failed = append(failed, record.Partition)
-	}
-	if len(offsets) != 0 {
-		c.broker.SetOffsets(offsets)
-	}
-	return failed
 }
 
-func (c *Client) consumeRecord(ctx context.Context, record *kgo.Record, handle func(context.Context, Record) error) error {
+func (w *partitionWorkers) revoke(_ context.Context, broker *kgo.Client, partitions map[string][]int32) {
+	w.mu.Lock()
+	var revoked []*partitionWorker
+	for _, ids := range partitions {
+		for _, id := range ids {
+			if worker := w.active[id]; worker != nil {
+				delete(w.active, id)
+				worker.stop()
+				revoked = append(revoked, worker)
+			}
+		}
+	}
+	w.mu.Unlock()
+
+	for _, worker := range revoked {
+		<-worker.done
+	}
+	broker.ResumeFetchPartitions(partitions)
+}
+
+func (c *Client) consumePartition(
+	ctx, assignment context.Context,
+	records []*kgo.Record,
+	handle func(context.Context, Record) error,
+) {
+	for _, record := range records {
+		if ctx.Err() != nil || assignment.Err() != nil {
+			return
+		}
+		if err := c.consumeRecord(ctx, assignment, record, handle); err != nil {
+			c.logUncommitted(ctx, record, err)
+			select {
+			case <-ctx.Done():
+			case <-assignment.Done():
+			}
+			return
+		}
+	}
+}
+
+func (c *Client) logUncommitted(ctx context.Context, record *kgo.Record, err error) {
+	c.logger.ErrorContext(ctx, "Kafka command left uncommitted", "error", err,
+		"topic", record.Topic, "partition", record.Partition, "offset", record.Offset)
+}
+
+func (c *Client) retry(
+	ctx, assignment context.Context,
+	record *kgo.Record,
+	err error,
+	attempt func() error,
+) error {
+	for err != nil && ctx.Err() == nil && assignment.Err() == nil {
+		c.logUncommitted(ctx, record, err)
+		if !waitForPartitionRetry(ctx, assignment, c.timeout) {
+			break
+		}
+		err = attempt()
+	}
+	return err
+}
+
+func waitForPartitionRetry(ctx, assignment context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-assignment.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (c *Client) consumeRecord(ctx, assignment context.Context, record *kgo.Record, handle func(context.Context, Record) error) error {
 	workCtx, stopWork := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopWork()
-	stopCallback := context.AfterFunc(c.brokerContext, stopWork)
+	stopCallback := context.AfterFunc(assignment, stopWork)
 	defer stopCallback()
-	handleCtx, cancel := context.WithTimeout(workCtx, 2*c.timeout)
-	defer cancel()
 	headers := headerCarrier(record.Headers)
-	handleCtx = c.propagator.Extract(handleCtx, &headers)
-	handleCtx, span := c.tracer.Start(handleCtx, "consume", trace.WithSpanKind(trace.SpanKindConsumer),
+	workCtx = c.propagator.Extract(workCtx, &headers)
+	workCtx, span := c.tracer.Start(workCtx, "consume", trace.WithSpanKind(trace.SpanKindConsumer),
 		trace.WithAttributes(attribute.String("messaging.destination.name", record.Topic)))
 	defer span.End()
-	err := handle(handleCtx, Record{
+	err := handle(workCtx, Record{
 		Topic: record.Topic, Key: record.Key, Value: record.Value, Headers: record.Headers,
 		Partition: record.Partition, Offset: record.Offset,
 	})
+	if err != nil {
+		var delivery interface{ RetryDelivery(context.Context) error }
+		if errors.As(err, &delivery) {
+			err = c.retry(ctx, assignment, record, err, func() error { return delivery.RetryDelivery(workCtx) })
+		}
+	}
 	if err == nil {
-		commitCtx, cancel := context.WithTimeout(workCtx, c.timeout)
-		err = c.broker.CommitRecords(commitCtx, record)
-		cancel()
+		commit := func() error {
+			commitCtx, cancel := context.WithTimeout(workCtx, c.timeout)
+			defer cancel()
+			return c.broker.CommitRecords(commitCtx, record)
+		}
+		err = c.retry(ctx, assignment, record, commit(), commit)
 	}
 	if err != nil {
 		span.RecordError(err)

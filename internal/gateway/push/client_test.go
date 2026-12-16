@@ -86,6 +86,9 @@ func TestRequestPositionRecordsDistinctGRPCStatuses(t *testing.T) {
 		require.Equal(t, code, status.Code(err))
 		if code != codes.OK {
 			require.ErrorContains(t, err, code.String())
+			var failure interface{ GRPCCode() string }
+			require.ErrorAs(t, err, &failure)
+			require.Equal(t, code.String(), failure.GRPCCode())
 		}
 	}
 
@@ -108,7 +111,7 @@ func TestRequestPositionRecordsDistinctGRPCStatuses(t *testing.T) {
 	for _, point := range data.DataPoints {
 		method, ok := point.Attributes.Value("rpc.method")
 		require.True(t, ok)
-		require.Equal(t, "SendPush", method.AsString())
+		require.Equal(t, pushv1.PushService_SendPush_FullMethodName, method.AsString())
 		code, ok := point.Attributes.Value("rpc.grpc.status_code")
 		require.True(t, ok)
 		require.EqualValues(t, 1, point.Count)

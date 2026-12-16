@@ -6,6 +6,7 @@ import (
 	"runtime/debug"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -26,7 +27,7 @@ func New(uc UseCase, hub *positionwatch.Hub, drainTimeout time.Duration) *Handle
 	return &Handler{uc: uc, hub: hub, drainTimeout: drainTimeout}
 }
 
-func (h *Handler) WatchTripPositions(req *tripv1.WatchTripPositionsRequest, out stream) error {
+func (h *Handler) WatchTripPositions(req *tripv1.WatchTripPositionsRequest, out stream) (resultErr error) {
 	id, err := convert.ParseID("trip_id", req.GetTripId())
 	if err != nil {
 		return domainerror.ToStatus(err)
@@ -50,9 +51,16 @@ func (h *Handler) WatchTripPositions(req *tripv1.WatchTripPositionsRequest, out 
 	}
 
 	sendCtx, stopSend := context.WithCancel(ctx)
-	defer stopSend()
 	sent := make(chan error, 1)
-	go sendPositions(sendCtx, out, subscription, sent)
+	senderDone := make(chan struct{})
+	go func() {
+		defer close(senderDone)
+		sendPositions(sendCtx, out, subscription, sent)
+	}()
+	defer func() {
+		stopSend()
+		waitForSender(ctx, senderDone, resultErr)
+	}()
 
 	select {
 	case <-subscription.Finishing():
@@ -70,6 +78,27 @@ func (h *Handler) WatchTripPositions(req *tripv1.WatchTripPositionsRequest, out 
 		default:
 			return err
 		}
+	}
+}
+
+func waitForSender(ctx context.Context, done <-chan struct{}, resultErr error) {
+	select {
+	case <-done:
+		return
+	default:
+	}
+
+	if ctx.Err() == nil {
+		// In grpc-go, writing the terminal status cancels the HTTP/2 stream's write quota wait.
+		transport, ok := grpc.ServerTransportStreamFromContext(ctx).(interface {
+			WriteStatus(*status.Status) error
+		})
+		if ok {
+			_ = transport.WriteStatus(status.Convert(resultErr))
+		}
+	}
+	if ctx.Err() != nil {
+		<-done
 	}
 }
 

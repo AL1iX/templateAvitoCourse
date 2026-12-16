@@ -34,7 +34,7 @@ type Client struct {
 	brokerContext   context.Context
 	stopBroker      context.CancelFunc
 	closeOnce       sync.Once
-	commandsTopic   string
+	workers         *partitionWorkers
 	timeout         time.Duration
 	logger          *slog.Logger
 	tracer          trace.Tracer
@@ -57,6 +57,7 @@ func New(
 		return nil, fmt.Errorf("register Kafka publish duration: %w", err)
 	}
 	brokerCtx, stopBroker := context.WithCancel(context.WithoutCancel(ctx))
+	workers := &partitionWorkers{active: make(map[int32]*partitionWorker)}
 	broker, err := kgo.NewClient(
 		kgo.WithContext(brokerCtx),
 		kgo.SeedBrokers(brokers...),
@@ -65,6 +66,8 @@ func New(
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
+		kgo.OnPartitionsRevoked(workers.revoke),
+		kgo.OnPartitionsLost(workers.revoke),
 		kgo.DialTimeout(timeout),
 		kgo.RecordDeliveryTimeout(max(timeout, time.Second)),
 	)
@@ -103,7 +106,7 @@ func New(
 		return nil, fmt.Errorf("register Kafka group lag: %w", err)
 	}
 	return &Client{
-		broker: broker, brokerContext: brokerCtx, stopBroker: stopBroker, commandsTopic: commandsTopic,
+		broker: broker, brokerContext: brokerCtx, stopBroker: stopBroker, workers: workers,
 		timeout: timeout, logger: logger, tracer: tracer,
 		propagator: propagator, publishDuration: publishDuration,
 	}, nil

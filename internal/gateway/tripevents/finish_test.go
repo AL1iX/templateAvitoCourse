@@ -18,8 +18,10 @@ import (
 	"github.com/AL1iX/templateAvitoCourse/internal/infra/kafka"
 )
 
-func TestFinishPublishesCompletedEvent(t *testing.T) {
-	ctx := t.Context()
+func TestFinishPublishesCompletedEventAfterRequestCancellation(t *testing.T) {
+	type traceKey struct{}
+	ctx, cancel := context.WithDeadline(context.WithValue(t.Context(), traceKey{}, "request trace"), time.Now().Add(time.Minute))
+	defer cancel()
 	startedAt := time.Date(2026, 12, 8, 8, 30, 0, 0, time.FixedZone("local", 5*60*60))
 	finishedAt := startedAt.Add(15 * time.Minute)
 	const id = "11111111-1111-4111-8111-111111111111"
@@ -30,8 +32,16 @@ func TestFinishPublishesCompletedEvent(t *testing.T) {
 	next := NewMockfinisher(controller)
 	broker := NewMockpublisher(controller)
 	gomock.InOrder(
-		next.EXPECT().Execute(ctx, id).Return(finished, nil),
-		broker.EXPECT().Publish(ctx, gomock.Any()).DoAndReturn(func(_ context.Context, record kafka.Record) error {
+		next.EXPECT().Execute(ctx, id).DoAndReturn(func(context.Context, string) (*trip.Trip, error) {
+			cancel()
+			return finished, nil
+		}),
+		broker.EXPECT().Publish(gomock.Any(), gomock.Any()).DoAndReturn(func(publishCtx context.Context, record kafka.Record) error {
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			require.NoError(t, publishCtx.Err())
+			_, hasDeadline := publishCtx.Deadline()
+			require.False(t, hasDeadline)
+			require.Equal(t, "request trace", publishCtx.Value(traceKey{}))
 			var body completedEvent
 			require.NoError(t, json.Unmarshal(record.Value, &body))
 			require.Equal(t, "trip.events.v1", record.Topic)

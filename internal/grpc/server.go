@@ -33,6 +33,15 @@ type tripService struct {
 	watch  *watchgrpc.Handler
 }
 
+type Server struct {
+	*grpc.Server
+	health *health.Server
+}
+
+func (s *Server) ShutdownHealth() {
+	s.health.Shutdown()
+}
+
 func New(
 	createUC create.UseCase,
 	getUC get.UseCase,
@@ -46,7 +55,7 @@ func New(
 	tracerProvider trace.TracerProvider,
 	propagator propagation.TextMapPropagator,
 	meter metric.Meter,
-) (*grpc.Server, error) {
+) (*Server, error) {
 	interceptor, err := newInterceptor(logger, tracerProvider, propagator, meter)
 	if err != nil {
 		return nil, err
@@ -68,7 +77,7 @@ func New(
 	healthService.SetServingStatus(tripv1.TripService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
 	healthv1.RegisterHealthServer(server, healthService)
 	reflection.Register(server)
-	return server, nil
+	return &Server{Server: server, health: healthService}, nil
 }
 
 func (s *tripService) CreateTrip(ctx context.Context, req *tripv1.CreateTripRequest) (*tripv1.Trip, error) {

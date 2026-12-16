@@ -72,7 +72,7 @@ func (u *UseCase) Execute(ctx context.Context, in model.CreateTripInput) (model.
 		return model.CreateTripResult{}, fmt.Errorf("create trip: %w", err)
 	}
 
-	u.recordCreation(ctx, t.ID())
+	recordCreation(ctx, u.metrics, u.logger, t.ID())
 	return model.CreateTripResult{Trip: t}, nil
 }
 
@@ -81,9 +81,9 @@ func newTrip(in model.CreateTripInput) (*trip.Trip, error) {
 		time.Now().UTC().Truncate(time.Microsecond))
 }
 
-func (u *UseCase) recordCreation(ctx context.Context, id string) {
-	u.metrics.TripCreated(ctx)
-	u.logger.InfoContext(ctx, "trip created", "trip_id", id)
+func recordCreation(ctx context.Context, metrics tripMetrics, logger *slog.Logger, id string) {
+	metrics.TripCreated(ctx)
+	logger.InfoContext(ctx, "trip created", "trip_id", id)
 }
 
 func (u *UseCase) replay(ctx context.Context, in model.CreateTripInput) (model.CreateTripResult, bool, error) {

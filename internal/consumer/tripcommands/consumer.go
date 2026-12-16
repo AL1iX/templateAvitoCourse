@@ -2,6 +2,7 @@ package tripcommands
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -10,33 +11,44 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
+	"github.com/AL1iX/templateAvitoCourse/internal/domain/trip"
 	"github.com/AL1iX/templateAvitoCourse/internal/infra/kafka"
 )
 
+const invalidCommand = "invalid_command"
+
 type Consumer struct {
-	creator  creator
-	broker   publisher
-	dlqTopic string
-	consumed metric.Int64Counter
-	logger   *slog.Logger
+	creator           creator
+	broker            publisher
+	dlqTopic          string
+	processingTimeout time.Duration
+	consumed          metric.Int64Counter
+	logger            *slog.Logger
 }
 
-func New(creator creator, broker publisher, dlqTopic string, meter metric.Meter, logger *slog.Logger) (*Consumer, error) {
+func New(creator creator, broker publisher, dlqTopic string, processingTimeout time.Duration,
+	meter metric.Meter, logger *slog.Logger,
+) (*Consumer, error) {
 	consumed, err := meter.Int64Counter("tripgo.commands.consumed")
 	if err != nil {
 		return nil, fmt.Errorf("register Kafka commands counter: %w", err)
 	}
-	return &Consumer{creator: creator, broker: broker, dlqTopic: dlqTopic, consumed: consumed, logger: logger}, nil
+	return &Consumer{
+		creator: creator, broker: broker, dlqTopic: dlqTopic, processingTimeout: processingTimeout,
+		consumed: consumed, logger: logger,
+	}, nil
 }
 
 func (c *Consumer) Handle(ctx context.Context, record kafka.Record) error {
 	commandID, input, err := decode(record.Value)
 	if err != nil {
-		return c.deadLetter(ctx, record, "invalid_command", err)
+		return c.deadLetter(ctx, record, invalidCommand, err)
 	}
-	duplicate, err := c.creator.Execute(ctx, commandID, input)
+	processingCtx, cancel := context.WithTimeout(ctx, c.processingTimeout)
+	duplicate, err := c.creator.Execute(processingCtx, commandID, input)
+	cancel()
 	if err != nil {
-		return c.deadLetter(ctx, record, "processing_failed", err)
+		return c.deadLetter(ctx, record, failureReason(err), err)
 	}
 	result := "ok"
 	if duplicate {
@@ -44,6 +56,18 @@ func (c *Consumer) Handle(ctx context.Context, record kafka.Record) error {
 	}
 	c.consumed.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result)))
 	return nil
+}
+
+func failureReason(err error) string {
+	var validation *trip.ValidationError
+	switch {
+	case errors.Is(err, trip.ErrDriverBusy):
+		return "driver_busy"
+	case errors.As(err, &validation):
+		return invalidCommand
+	default:
+		return "processing_failed"
+	}
 }
 
 func (c *Consumer) deadLetter(ctx context.Context, record kafka.Record, reason string, cause error) error {
@@ -56,13 +80,29 @@ func (c *Consumer) deadLetter(ctx context.Context, record kafka.Record, reason s
 		{Key: "dlq.occurred_at", Value: time.Now().UTC().AppendFormat(nil, time.RFC3339Nano)},
 	}
 	headers := append(append([]kafka.Header(nil), record.Headers...), details...)
-	if err := c.broker.Publish(ctx, kafka.Record{
-		Topic: c.dlqTopic, Key: record.Key, Value: record.Value, Headers: headers,
-	}); err != nil {
-		return fmt.Errorf("publish command to DLQ: %w", err)
+	message := kafka.Record{Topic: c.dlqTopic, Key: record.Key, Value: record.Value, Headers: headers}
+	deliver := func(ctx context.Context) error {
+		if err := c.broker.Publish(ctx, message); err != nil {
+			return fmt.Errorf("publish command to DLQ: %w", err)
+		}
+		c.logger.ErrorContext(ctx, "Kafka command sent to DLQ", "reason", reason,
+			"topic", record.Topic, "partition", record.Partition, "offset", record.Offset)
+		c.consumed.Add(ctx, 1, metric.WithAttributes(attribute.String("result", "dlq")))
+		return nil
 	}
-	c.logger.ErrorContext(ctx, "Kafka command sent to DLQ", "reason", reason,
-		"topic", record.Topic, "partition", record.Partition, "offset", record.Offset)
-	c.consumed.Add(ctx, 1, metric.WithAttributes(attribute.String("result", "dlq")))
+	if err := deliver(ctx); err != nil {
+		return &deliveryError{error: err, retry: deliver}
+	}
 	return nil
+}
+
+type deliveryError struct {
+	error
+	retry func(context.Context) error
+}
+
+func (e *deliveryError) Unwrap() error { return e.error }
+
+func (e *deliveryError) RetryDelivery(ctx context.Context) error {
+	return e.retry(ctx)
 }

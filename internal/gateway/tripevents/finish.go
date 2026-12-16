@@ -51,12 +51,13 @@ func (f *Finish) Execute(ctx context.Context, id string) (*trip.Trip, error) {
 		return nil, err
 	}
 
+	publishCtx := context.WithoutCancel(ctx)
 	result := "ok"
-	if err := f.publish(ctx, t); err != nil {
+	if err := f.publish(publishCtx, t); err != nil {
 		result = "error"
-		f.logger.ErrorContext(ctx, "publish trip completed event failed", "trip_id", t.ID(), "error", err)
+		f.logger.ErrorContext(publishCtx, "publish trip completed event failed", "trip_id", t.ID(), "error", err)
 	}
-	f.published.Add(ctx, 1, metric.WithAttributes(
+	f.published.Add(publishCtx, 1, metric.WithAttributes(
 		attribute.String("event_type", completedEventType), attribute.String("result", result),
 	))
 	return t, nil

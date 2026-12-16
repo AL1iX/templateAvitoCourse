@@ -48,7 +48,7 @@ const (
 
 type Container struct {
 	server          *http.Server
-	grpcServer      *grpc.Server
+	grpcServer      *tripgrpc.Server
 	grpcAddr        string
 	pool            *pgxpool.Pool
 	tripRepo        *triprepo.Repository
@@ -147,8 +147,8 @@ func build(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (_ 
 	}
 
 	createUC := createuc.New(tripRepo, tripRepo, txManager, m.trips, logger)
-	commands, err := tripcommands.New(createuc.NewCommandHandler(createUC, tripRepo),
-		broker, cfg.TripCommandsDLQTopic, meter, logger)
+	commands, err := tripcommands.New(createuc.NewCommandHandler(tripRepo, tripRepo, txManager, m.trips, logger),
+		broker, cfg.TripCommandsDLQTopic, 2*cfg.BrokerRequestTimeout, meter, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -280,6 +280,7 @@ func (c *Container) shutdown(
 	var errs []error
 
 	c.positionHub.Close()
+	c.grpcServer.ShutdownHealth()
 	grpcShutdown := make(chan error, 1)
 	go func() { grpcShutdown <- c.shutdownGRPC(ctx) }()
 	if err := c.server.Shutdown(ctx); err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,7 +23,10 @@ import (
 	positionwatch "github.com/AL1iX/templateAvitoCourse/internal/usecase/position/watch"
 )
 
-const watchTripID = "11111111-1111-4111-8111-111111111111"
+const (
+	watchTripID = "11111111-1111-4111-8111-111111111111"
+	otherTripID = "22222222-2222-4222-8222-222222222222"
+)
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
@@ -168,6 +172,63 @@ func TestWatchClosesWhenSlowSendIsBlocked(t *testing.T) {
 	waitSignal(t, deadline, released)
 }
 
+func TestWatchJoinsBlockedTransportSendWithoutClosingAnotherStream(t *testing.T) {
+	hub := positionwatch.New(1)
+	uc := NewMockUseCase(gomock.NewController(t))
+	uc.EXPECT().Execute(gomock.Any(), watchTripID).Return(activeTrip(), nil)
+	uc.EXPECT().Execute(gomock.Any(), otherTripID).Return(activeTrip(), nil)
+	server := &flowControlServer{
+		handler:     New(uc, hub, time.Second),
+		firstSent:   make(chan struct{}),
+		sendStarted: make(chan struct{}),
+		sendDone:    make(chan struct{}),
+		result:      make(chan flowControlResult, 1),
+	}
+	client := startTestServer(t, server,
+		grpc.WithStaticStreamWindowSize(64<<10), grpc.WithStaticConnWindowSize(4<<20))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	slow, err := client.WatchTripPositions(ctx, &tripv1.WatchTripPositionsRequest{TripId: watchTripID})
+	require.NoError(t, err)
+	_, err = slow.Header()
+	require.NoError(t, err)
+	other, err := client.WatchTripPositions(ctx, &tripv1.WatchTripPositionsRequest{TripId: otherTripID})
+	require.NoError(t, err)
+	_, err = other.Header()
+	require.NoError(t, err)
+
+	hub.Publish(trip.RestorePosition(1, watchTripID, trip.Point{}, time.Time{}))
+	waitSignal(t, ctx, server.firstSent)
+	hub.Publish(trip.RestorePosition(2, watchTripID, trip.Point{}, time.Time{}))
+	waitSignal(t, ctx, server.sendStarted)
+	hub.Publish(trip.RestorePosition(3, watchTripID, trip.Point{}, time.Time{}))
+	hub.Publish(trip.RestorePosition(4, watchTripID, trip.Point{}, time.Time{}))
+
+	select {
+	case result := <-server.result:
+		require.Equal(t, codes.ResourceExhausted, status.Code(result.err))
+		require.True(t, result.joined, "Watch returned while the transport Send was still blocked")
+	case <-ctx.Done():
+		t.Fatal("Watch did not stop while Send was waiting for flow-control credit")
+	}
+
+	hub.Publish(trip.RestorePosition(5, otherTripID, trip.Point{}, time.Time{}))
+	position, err := other.Recv()
+	require.NoError(t, err)
+	require.EqualValues(t, 5, position.GetId())
+	hub.Finish(otherTripID)
+	_, err = other.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	for {
+		_, err := slow.Recv()
+		if err != nil {
+			require.Equal(t, codes.ResourceExhausted, status.Code(err))
+			break
+		}
+	}
+}
+
 func TestWatchDrainsQueuedPositionAfterFinish(t *testing.T) {
 	hub := positionwatch.New(1)
 	controller := gomock.NewController(t)
@@ -234,11 +295,61 @@ func (s *watchServer) WatchTripPositions(req *tripv1.WatchTripPositionsRequest, 
 	return s.handler.WatchTripPositions(req, stream)
 }
 
+type flowControlResult struct {
+	err    error
+	joined bool
+}
+
+type flowControlServer struct {
+	tripv1.UnimplementedTripServiceServer
+	handler     *Handler
+	firstSent   chan struct{}
+	sendStarted chan struct{}
+	sendDone    chan struct{}
+	result      chan flowControlResult
+}
+
+func (s *flowControlServer) WatchTripPositions(req *tripv1.WatchTripPositionsRequest, stream grpc.ServerStreamingServer[tripv1.Position]) error {
+	if req.GetTripId() != watchTripID {
+		return s.handler.WatchTripPositions(req, stream)
+	}
+	err := s.handler.WatchTripPositions(req, flowControlStream{ServerStreamingServer: stream, server: s})
+	result := flowControlResult{err: err}
+	select {
+	case <-s.sendDone:
+		result.joined = true
+	default:
+	}
+	s.result <- result
+	return err
+}
+
+type flowControlStream struct {
+	grpc.ServerStreamingServer[tripv1.Position]
+	server *flowControlServer
+}
+
+func (s flowControlStream) Send(position *tripv1.Position) error {
+	if position.GetId() == 1 {
+		defer close(s.server.firstSent)
+	}
+	if position.GetId() == 2 {
+		close(s.server.sendStarted)
+		defer close(s.server.sendDone)
+	}
+	return s.ServerStreamingServer.Send(&tripv1.Position{Id: position.GetId(), TripId: strings.Repeat("x", 256<<10)})
+}
+
 func startWatchServer(t *testing.T, handler *Handler) tripv1.TripServiceClient {
+	t.Helper()
+	return startTestServer(t, &watchServer{handler: handler})
+}
+
+func startTestServer(t *testing.T, service tripv1.TripServiceServer, options ...grpc.DialOption) tripv1.TripServiceClient {
 	t.Helper()
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer()
-	tripv1.RegisterTripServiceServer(server, &watchServer{handler: handler})
+	tripv1.RegisterTripServiceServer(server, service)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -250,12 +361,13 @@ func startWatchServer(t *testing.T, handler *Handler) tripv1.TripServiceClient {
 		<-done
 	})
 
-	conn, err := grpc.NewClient("passthrough:///watch",
+	options = append(options,
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
 			return listener.DialContext(ctx)
 		}),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	)
+	conn, err := grpc.NewClient("passthrough:///watch", options...)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
 	return tripv1.NewTripServiceClient(conn)

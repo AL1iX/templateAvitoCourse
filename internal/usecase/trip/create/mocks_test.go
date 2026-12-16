@@ -18,6 +18,44 @@ import (
 	gomock "go.uber.org/mock/gomock"
 )
 
+// MocktripSaver is a mock of tripSaver interface.
+type MocktripSaver struct {
+	ctrl     *gomock.Controller
+	recorder *MocktripSaverMockRecorder
+	isgomock struct{}
+}
+
+// MocktripSaverMockRecorder is the mock recorder for MocktripSaver.
+type MocktripSaverMockRecorder struct {
+	mock *MocktripSaver
+}
+
+// NewMocktripSaver creates a new mock instance.
+func NewMocktripSaver(ctrl *gomock.Controller) *MocktripSaver {
+	mock := &MocktripSaver{ctrl: ctrl}
+	mock.recorder = &MocktripSaverMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MocktripSaver) EXPECT() *MocktripSaverMockRecorder {
+	return m.recorder
+}
+
+// Save mocks base method.
+func (m *MocktripSaver) Save(ctx context.Context, t *trip.Trip) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Save", ctx, t)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Save indicates an expected call of Save.
+func (mr *MocktripSaverMockRecorder) Save(ctx, t any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Save", reflect.TypeOf((*MocktripSaver)(nil).Save), ctx, t)
+}
+
 // MocktripRepository is a mock of tripRepository interface.
 type MocktripRepository struct {
 	ctrl     *gomock.Controller
@@ -69,6 +107,73 @@ func (m *MocktripRepository) Save(ctx context.Context, t *trip.Trip) error {
 func (mr *MocktripRepositoryMockRecorder) Save(ctx, t any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Save", reflect.TypeOf((*MocktripRepository)(nil).Save), ctx, t)
+}
+
+// MockcommandStore is a mock of commandStore interface.
+type MockcommandStore struct {
+	ctrl     *gomock.Controller
+	recorder *MockcommandStoreMockRecorder
+	isgomock struct{}
+}
+
+// MockcommandStoreMockRecorder is the mock recorder for MockcommandStore.
+type MockcommandStoreMockRecorder struct {
+	mock *MockcommandStore
+}
+
+// NewMockcommandStore creates a new mock instance.
+func NewMockcommandStore(ctrl *gomock.Controller) *MockcommandStore {
+	mock := &MockcommandStore{ctrl: ctrl}
+	mock.recorder = &MockcommandStoreMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockcommandStore) EXPECT() *MockcommandStoreMockRecorder {
+	return m.recorder
+}
+
+// CommandProcessed mocks base method.
+func (m *MockcommandStore) CommandProcessed(ctx context.Context, id string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CommandProcessed", ctx, id)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CommandProcessed indicates an expected call of CommandProcessed.
+func (mr *MockcommandStoreMockRecorder) CommandProcessed(ctx, id any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CommandProcessed", reflect.TypeOf((*MockcommandStore)(nil).CommandProcessed), ctx, id)
+}
+
+// LockCommand mocks base method.
+func (m *MockcommandStore) LockCommand(ctx context.Context, id string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LockCommand", ctx, id)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// LockCommand indicates an expected call of LockCommand.
+func (mr *MockcommandStoreMockRecorder) LockCommand(ctx, id any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LockCommand", reflect.TypeOf((*MockcommandStore)(nil).LockCommand), ctx, id)
+}
+
+// SaveProcessedCommand mocks base method.
+func (m *MockcommandStore) SaveProcessedCommand(ctx context.Context, id, tripID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SaveProcessedCommand", ctx, id, tripID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SaveProcessedCommand indicates an expected call of SaveProcessedCommand.
+func (mr *MockcommandStoreMockRecorder) SaveProcessedCommand(ctx, id, tripID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SaveProcessedCommand", reflect.TypeOf((*MockcommandStore)(nil).SaveProcessedCommand), ctx, id, tripID)
 }
 
 // MockidempotencyStore is a mock of idempotencyStore interface.

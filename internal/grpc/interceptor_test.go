@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
@@ -55,4 +56,14 @@ func TestNewRegistersTripHealthAndReflection(t *testing.T) {
 	require.Contains(t, services, "tripgo.trip.v1.TripService")
 	require.Contains(t, services, "grpc.health.v1.Health")
 	require.Contains(t, services, "grpc.reflection.v1.ServerReflection")
+
+	for _, service := range []string{"", "tripgo.trip.v1.TripService"} {
+		response, err := server.health.Check(t.Context(), &healthv1.HealthCheckRequest{Service: service})
+		require.NoError(t, err)
+		require.Equal(t, healthv1.HealthCheckResponse_SERVING, response.GetStatus())
+	}
+	server.ShutdownHealth()
+	response, err := server.health.Check(t.Context(), &healthv1.HealthCheckRequest{Service: "tripgo.trip.v1.TripService"})
+	require.NoError(t, err)
+	require.Equal(t, healthv1.HealthCheckResponse_NOT_SERVING, response.GetStatus())
 }

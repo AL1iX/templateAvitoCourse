@@ -29,6 +29,14 @@ type Client struct {
 	logger     *slog.Logger
 }
 
+type requestError struct {
+	cause error
+}
+
+func (e requestError) Error() string    { return "send push: " + e.cause.Error() }
+func (e requestError) Unwrap() error    { return e.cause }
+func (e requestError) GRPCCode() string { return status.Code(e.cause).String() }
+
 func New(addr string, timeout time.Duration, propagator propagation.TextMapPropagator, meter metric.Meter, logger *slog.Logger) (*Client, error) {
 	duration, err := meter.Float64Histogram("rpc.client.duration", metric.WithUnit("s"),
 		metric.WithExplicitBucketBoundaries(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5))
@@ -79,11 +87,11 @@ func (c *Client) RequestPosition(ctx context.Context, tripID, driverID string) e
 		Data:        map[string]string{"trip_id": tripID},
 	})
 	c.duration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(
-		attribute.String("rpc.method", "SendPush"),
+		attribute.String("rpc.method", pushv1.PushService_SendPush_FullMethodName),
 		attribute.Int64("rpc.grpc.status_code", int64(status.Code(err))),
 	))
 	if err != nil {
-		return fmt.Errorf("send push: %w", err)
+		return requestError{cause: err}
 	}
 	return nil
 }

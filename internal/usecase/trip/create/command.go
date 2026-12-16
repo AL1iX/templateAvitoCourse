@@ -3,30 +3,28 @@ package create
 import (
 	"context"
 	"fmt"
+	"log/slog"
 
 	"github.com/AL1iX/templateAvitoCourse/internal/model"
 )
 
-type commandStore interface {
-	LockCommand(ctx context.Context, id string) error
-	CommandProcessed(ctx context.Context, id string) (bool, error)
-	SaveProcessedCommand(ctx context.Context, id, tripID string) error
-}
-
 type CommandHandler struct {
-	create *UseCase
-	inbox  commandStore
+	repo    tripSaver
+	inbox   commandStore
+	tx      txManager
+	metrics tripMetrics
+	logger  *slog.Logger
 }
 
-func NewCommandHandler(create *UseCase, inbox commandStore) *CommandHandler {
-	return &CommandHandler{create: create, inbox: inbox}
+func NewCommandHandler(repo tripSaver, inbox commandStore, tx txManager, metrics tripMetrics, logger *slog.Logger) *CommandHandler {
+	return &CommandHandler{repo: repo, inbox: inbox, tx: tx, metrics: metrics, logger: logger}
 }
 
 func (h *CommandHandler) Execute(ctx context.Context, id string, in model.CreateTripInput) (bool, error) {
 	var duplicate bool
 	var tripID string
 
-	err := h.create.tx.Do(ctx, func(ctx context.Context) error {
+	err := h.tx.Do(ctx, func(ctx context.Context) error {
 		if err := h.inbox.LockCommand(ctx, id); err != nil {
 			return err
 		}
@@ -40,7 +38,7 @@ func (h *CommandHandler) Execute(ctx context.Context, id string, in model.Create
 		if err != nil {
 			return err
 		}
-		if err := h.create.repo.Save(ctx, t); err != nil {
+		if err := h.repo.Save(ctx, t); err != nil {
 			return err
 		}
 		tripID = t.ID()
@@ -50,7 +48,7 @@ func (h *CommandHandler) Execute(ctx context.Context, id string, in model.Create
 		return false, fmt.Errorf("create trip from command: %w", err)
 	}
 	if !duplicate {
-		h.create.recordCreation(ctx, tripID)
+		recordCreation(ctx, h.metrics, h.logger, tripID)
 	}
 	return duplicate, nil
 }
