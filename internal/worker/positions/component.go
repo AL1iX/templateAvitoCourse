@@ -2,6 +2,7 @@ package positions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -269,7 +270,12 @@ func (c *Component) handle(t task) {
 		result = resultError
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "position request failed")
-		c.logger.WarnContext(ctx, "position request failed", "trip_id", t.trip.TripID, "error", err)
+		fields := []any{"trip_id", t.trip.TripID, "error", err}
+		var failure interface{ GRPCCode() string }
+		if errors.As(err, &failure) {
+			fields = append(fields, "grpc_code", failure.GRPCCode())
+		}
+		c.logger.WarnContext(ctx, "position request failed", fields...)
 	}
 	c.metrics.PositionRequest(ctx, result)
 	c.metrics.PositionRequestDuration(ctx, result, duration)
